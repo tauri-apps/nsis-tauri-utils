@@ -7,7 +7,7 @@ nsis_plugin::nsis_plugin!();
 /* start-marker */
 extern crate alloc;
 
-use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
+use alloc::{borrow::ToOwned, vec, vec::Vec};
 use core::{ffi::c_void, mem, ops::Deref, ops::DerefMut, ptr};
 
 use windows_sys::{
@@ -59,7 +59,7 @@ nsis_fn! {
     fn FindProcess(nsis: &mut Nsis) -> Result<()> {
         let name = nsis.stack.pop()?;
 
-        if !get_processes(&name).is_empty() {
+        if !get_processes(&encode_utf16(&name)).is_empty() {
             nsis.stack.push_int(0)
         } else {
             nsis.stack.push_int(1)
@@ -76,7 +76,7 @@ nsis_fn! {
     fn FindProcessCurrentUser(nsis: &mut Nsis) -> Result<()> {
         let name = nsis.stack.pop()?;
 
-        let processes = get_processes(&name);
+        let processes = get_processes(&encode_utf16(&name));
 
         if let Some(user_sid) = unsafe { get_sid(GetCurrentProcessId()) } {
             if processes
@@ -111,7 +111,7 @@ nsis_fn! {
     fn KillProcess(nsis: &mut Nsis) -> Result<()> {
         let name = nsis.stack.pop()?;
 
-        let processes = get_processes(&name);
+        let processes = get_processes(&encode_utf16(&name));
 
         if processes.is_empty() {
             return nsis.stack.push_int(2);
@@ -140,7 +140,7 @@ nsis_fn! {
     fn KillProcessCurrentUser(nsis: &mut Nsis) -> Result<()> {
         let name = nsis.stack.pop()?;
 
-        let processes = get_processes(&name);
+        let processes = get_processes(&encode_utf16(&name));
 
         if processes.is_empty() {
             return nsis.stack.push_int(2);
@@ -311,7 +311,7 @@ unsafe fn get_sid(pid: u32) -> Option<OwnedSid> {
     }
 }
 
-fn get_processes(name: &str) -> Vec<u32> {
+fn get_processes(name: &[u16]) -> Vec<u32> {
     let mut processes = Vec::new();
 
     unsafe {
@@ -327,7 +327,11 @@ fn get_processes(name: &str) -> Vec<u32> {
         let mut more = Process32FirstW(*snapshot, &mut entry);
         while more != FALSE {
             if entry.th32ProcessID != current_pid
-                && decode_utf16_lossy(&entry.szExeFile).eq_ignore_ascii_case(name)
+                && entry
+                    .szExeFile
+                    // `name` here is NUL terminated so can get the string slice and compare directly
+                    .get(..name.len())
+                    .is_some_and(|exe| equal_name(exe, name))
             {
                 processes.push(entry.th32ProcessID);
             }
@@ -369,12 +373,15 @@ fn equal_name(a: &[u16], b: &[u16]) -> bool {
 
 /// Collect all running processes with the executable path, ignore processes we can't query
 fn get_running_processes(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCESS>, u32> {
-    let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
-    if name.is_empty() {
+    let path: Vec<_> = encode_utf16(path);
+    let name = path
+        .rsplit(|&c| c == b'\\' as u16 || c == b'/' as u16)
+        .next()
+        .unwrap_or_default();
+    // encode_utf16 includes the trailing NUL even for an empty filename.
+    if name == [0] {
         return Err(ERROR_INVALID_PARAMETER);
     }
-    // Note: `path` is not null-terminated
-    let path: Vec<_> = path.encode_utf16().collect();
     let mut buffer = Vec::new();
     // A process may exit or deny access. Keep scanning for other instances.
     let instances = get_processes(name)
@@ -387,7 +394,7 @@ fn get_running_processes(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCE
             }
             let process_path = query_process_path(*process, &mut buffer)?;
             // QueryFullProcessImageNameW excludes the trailing NUL from its length.
-            if !equal_name(process_path, &path) {
+            if !equal_name(process_path, &path[..path.len() - 1]) {
                 return None;
             }
 
@@ -646,15 +653,6 @@ unsafe fn run_as_user(program: &str, arguments: &str) -> bool {
 
 fn encode_utf16(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn decode_utf16_lossy(bytes: &[u16]) -> String {
-    let bytes = bytes
-        .iter()
-        .position(|c| *c == 0)
-        .map(|nul| &bytes[..nul])
-        .unwrap_or(bytes);
-    String::from_utf16_lossy(bytes)
 }
 
 fn shell_execute(program_wide: &[u16], arguments: &str) -> bool {
