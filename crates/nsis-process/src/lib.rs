@@ -7,7 +7,7 @@ nsis_plugin::nsis_plugin!();
 /* start-marker */
 extern crate alloc;
 
-use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
+use alloc::{borrow::ToOwned, vec, vec::Vec};
 use core::{ffi::c_void, mem, ops::Deref, ops::DerefMut, ptr};
 
 use windows_sys::{
@@ -16,8 +16,10 @@ use windows_sys::{
     Win32::{
         Foundation::{
             CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ELEVATION_REQUIRED,
-            ERROR_INVALID_PARAMETER, ERROR_NOT_ALL_ASSIGNED, FALSE, HANDLE, LUID, TRUE,
+            ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NOT_ALL_ASSIGNED, FALSE,
+            FILETIME, HANDLE, INVALID_HANDLE_VALUE, LUID, MAX_PATH, TRUE,
         },
+        Globalization::{CompareStringOrdinal, CSTR_EQUAL},
         Security::{
             AdjustTokenPrivileges, DuplicateTokenEx, EqualSid, GetTokenInformation,
             LookupPrivilegeValueW, SecurityAnonymous, TokenElevation, TokenPrimary, TokenUser,
@@ -30,10 +32,15 @@ use windows_sys::{
                 CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
                 TH32CS_SNAPPROCESS,
             },
+            RestartManager::{
+                RmEndSession, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
+                RM_UNIQUE_PROCESS,
+            },
             Threading::{
-                CreateProcessWithTokenW, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
-                OpenProcessToken, TerminateProcess, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, STARTUPINFOW,
+                CreateProcessWithTokenW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes,
+                OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
+                PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_TERMINATE, STARTUPINFOW,
             },
         },
         UI::{
@@ -255,30 +262,173 @@ unsafe fn get_sid(pid: u32) -> Option<OwnedSid> {
     }
 }
 
-fn get_processes(name: &str) -> Vec<u32> {
-    let current_pid = unsafe { GetCurrentProcessId() };
-    let mut processes = Vec::new();
+fn equal_name(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len()
+        && unsafe {
+            CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, TRUE)
+                == CSTR_EQUAL
+        }
+}
 
+fn visit_processes(name: &[u16], mut visit: impl FnMut(u32)) {
     unsafe {
-        let handle = OwnedHandle::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
-
-        let mut process = PROCESSENTRY32W {
+        let snapshot = OwnedHandle::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+        if snapshot.is_invalid() {
+            return;
+        }
+        let current_pid = GetCurrentProcessId();
+        let mut entry = PROCESSENTRY32W {
             dwSize: mem::size_of::<PROCESSENTRY32W>() as u32,
             ..mem::zeroed()
         };
+        let mut more = Process32FirstW(*snapshot, &mut entry);
+        while more != FALSE {
+            if entry.th32ProcessID != current_pid
+                && entry
+                    .szExeFile
+                    .get(..name.len())
+                    .is_some_and(|exe| equal_name(exe, name))
+            {
+                visit(entry.th32ProcessID);
+            }
+            more = Process32NextW(*snapshot, &mut entry);
+        }
+    }
+}
 
-        if Process32FirstW(*handle, &mut process) == TRUE {
-            while Process32NextW(*handle, &mut process) == TRUE {
-                if current_pid != process.th32ProcessID
-                    && decode_utf16_lossy(&process.szExeFile).to_lowercase() == name.to_lowercase()
-                {
-                    processes.push(process.th32ProcessID);
+fn get_processes(name: &str) -> Vec<u32> {
+    let mut processes = Vec::new();
+    visit_processes(&encode_utf16(name), |pid| processes.push(pid));
+    processes
+}
+
+const MAX_PROCESS_PATH_LENGTH: usize = 32_768;
+
+// Reference implementation: https://github.com/microsoft/inno-updater/blob/c2d70d5a6271ba0abda54bb8f759370d82c9a901/src/process.rs#L245
+fn query_process_path(
+    buffer: &mut Vec<u16>,
+    mut query: impl FnMut(&mut [u16]) -> core::result::Result<usize, u32>,
+) -> Option<&[u16]> {
+    if buffer.is_empty() {
+        buffer.resize(MAX_PATH as usize, 0);
+    }
+    loop {
+        match query(buffer) {
+            Ok(len) => return buffer.get(..len),
+            Err(ERROR_INSUFFICIENT_BUFFER) if buffer.len() < MAX_PROCESS_PATH_LENGTH => {
+                let size = (buffer.len() * 2).min(MAX_PROCESS_PATH_LENGTH);
+                buffer.reserve_exact(size - buffer.len());
+                buffer.resize(size, 0);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn collect_instances(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCESS>, u32> {
+    let path: Vec<_> = encode_utf16(path);
+    let name = path
+        .rsplit(|&c| c == b'\\' as u16 || c == b'/' as u16)
+        .next()
+        .unwrap_or_default();
+    // encode_utf16 includes the trailing NUL even for an empty filename.
+    if name == [0] {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let mut instances = Vec::new();
+    let mut image = Vec::new();
+    // A process may exit or deny access. Keep scanning for other instances.
+    visit_processes(name, |pid| unsafe {
+        let process = OwnedHandle::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+        if process.is_invalid() {
+            return;
+        }
+        let Some(process_path) = query_process_path(&mut image, |buffer| {
+            let mut len = buffer.len() as u32;
+            if QueryFullProcessImageNameW(*process, 0, buffer.as_mut_ptr(), &mut len) == FALSE {
+                Err(GetLastError())
+            } else {
+                Ok(len as usize)
+            }
+        }) else {
+            return;
+        };
+        // QueryFullProcessImageNameW excludes the trailing NUL from its length.
+        if equal_name(process_path, &path[..path.len() - 1]) {
+            let mut app = RM_UNIQUE_PROCESS {
+                dwProcessId: pid,
+                ProcessStartTime: FILETIME::default(),
+            };
+            let (mut exit, mut kernel, mut user) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            if GetProcessTimes(
+                *process,
+                &mut app.ProcessStartTime,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            ) == FALSE
+            {
+                return;
+            }
+            instances.push(app);
+        }
+    });
+    Ok(instances)
+}
+
+fn register_instances(path: &str) -> core::result::Result<Option<u32>, u32> {
+    let instances = collect_instances(path)?;
+    if instances.is_empty() {
+        return Ok(None);
+    }
+    let mut session = 0;
+    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    unsafe {
+        if RmStartSession(&mut session, 0, key.as_mut_ptr()) != 0 {
+            // Preserve the installer's fallback when Restart Manager is unavailable.
+            return Ok(None);
+        }
+        let error = RmRegisterResources(
+            session,
+            0,
+            ptr::null(),
+            instances.len() as u32,
+            instances.as_ptr(),
+            0,
+            ptr::null(),
+        );
+        if error != 0 {
+            RmEndSession(session);
+            return Err(error);
+        }
+    }
+    Ok(Some(session))
+}
+
+nsis_fn! {
+    /// Register all instances of an absolute executable path in one Restart Manager session.
+    /// Pop the Win32 status first, then the session handle (empty if none).
+    /// The caller must end any returned session with RmEndSession, including handle 0.
+    fn RegisterAppInstances(nsis: &mut Nsis) -> Result<()> {
+        let path = nsis.stack.pop()?;
+        match register_instances(&path) {
+            Ok(Some(session)) => {
+                let result = nsis.stack.push_int(session as isize).and_then(|_| nsis.stack.push_int(0));
+                if result.is_err() {
+                    unsafe { RmEndSession(session); }
                 }
+                result
+            }
+            other => {
+                nsis.stack.push("")?;
+                nsis.stack.push_int(other.err().unwrap_or(0) as isize)
             }
         }
     }
-
-    processes
 }
 
 unsafe fn is_elevated(process: HANDLE) -> bool {
@@ -450,15 +600,6 @@ fn encode_utf16(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(core::iter::once(0)).collect()
 }
 
-fn decode_utf16_lossy(bytes: &[u16]) -> String {
-    let bytes = bytes
-        .iter()
-        .position(|c| *c == 0)
-        .map(|nul| &bytes[..nul])
-        .unwrap_or(bytes);
-    String::from_utf16_lossy(bytes)
-}
-
 fn shell_execute(program_wide: &[u16], arguments: &str) -> bool {
     let arguments_wide = encode_utf16(arguments);
     let result = unsafe {
@@ -482,7 +623,7 @@ impl OwnedHandle {
     }
 
     fn is_invalid(&self) -> bool {
-        self.0.is_null()
+        self.0.is_null() || self.0 == INVALID_HANDLE_VALUE
     }
 }
 
@@ -529,6 +670,55 @@ mod tests {
 
     use super::*;
     use nsis_plugin::testing::TestInstaller;
+
+    #[test]
+    fn process_path_grows_and_reuses_buffer() {
+        let mut buffer = Vec::new();
+        let initial = MAX_PATH as usize;
+        let path = query_process_path(&mut buffer, |buf| {
+            if buf.len() == initial {
+                return Err(ERROR_INSUFFICIENT_BUFFER);
+            }
+            assert_eq!(buf.len(), initial * 2);
+            Ok(initial + 1)
+        })
+        .unwrap();
+        assert_eq!(path.len(), initial + 1);
+        let short = query_process_path(&mut buffer, |buf| {
+            assert_eq!(buf.len(), initial * 2);
+            buf[0] = 42;
+            Ok(1)
+        });
+        assert_eq!(short, Some([42].as_slice()));
+    }
+
+    #[test]
+    fn process_path_skips_errors_and_limits_growth() {
+        let mut buffer = Vec::new();
+        assert!(query_process_path(&mut buffer, |_| Err(ERROR_ACCESS_DENIED)).is_none());
+        assert_eq!(buffer.len(), MAX_PATH as usize);
+        assert!(query_process_path(&mut buffer, |_| Err(ERROR_INSUFFICIENT_BUFFER)).is_none());
+        assert_eq!(buffer.len(), MAX_PROCESS_PATH_LENGTH);
+    }
+
+    #[test]
+    fn reject_empty_filename() {
+        assert_eq!(collect_instances("").err(), Some(ERROR_INVALID_PARAMETER));
+        assert_eq!(
+            collect_instances(r"C:\").err(),
+            Some(ERROR_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn register_missing_app() {
+        let mut installer = TestInstaller::stock();
+        installer.push(r"C:\missing\nsis-process-test-missing.exe");
+        installer.call(RegisterAppInstances);
+        assert_eq!(installer.pop().as_deref(), Some("0"));
+        assert_eq!(installer.pop().as_deref(), Some(""));
+        assert!(!installer.error());
+    }
 
     #[test]
     fn find_process() {

@@ -57,6 +57,19 @@ Var Report
     ${StringPlugin}::StrReplace "$1" "x" "xx"
     !insertmacro Check "$1" "${Prefix}: output truncated to host string capacity"
 
+    ${ProcessPlugin}::RegisterAppInstances "$EXEDIR\${FIXTURE_PREFIX}-missing.exe"
+    !insertmacro Check "0" "${Prefix}: missing app status"
+    !insertmacro Check "" "${Prefix}: missing app has no session"
+
+    ${ProcessPlugin}::RegisterAppInstances /NOUNLOAD "$EXEDIR\${FIXTURE_PREFIX}-${Prefix}-kill.exe"
+    !insertmacro Check "0" "${Prefix}: register running fixture"
+    Pop $R1
+    StrCmp $R1 "" 0 +3
+    SetErrorLevel 1
+    Quit
+    System::Call 'rstrtmgr::RmEndSession(i R1) i.s'
+    !insertmacro Check "0" "${Prefix}: end fixture session"
+
     ${ProcessPlugin}::FindProcess "${FIXTURE_PREFIX}-${Prefix}-kill.exe"
     !insertmacro Check "0" "${Prefix}: find running fixture"
     ${ProcessPlugin}::FindProcessCurrentUser "${FIXTURE_PREFIX}-${Prefix}-current.exe"
