@@ -33,8 +33,8 @@ use windows_sys::{
                 TH32CS_SNAPPROCESS,
             },
             RestartManager::{
-                RmEndSession, RmRegisterResources, RmShutdown, RmStartSession, CCH_RM_SESSION_KEY,
-                RM_UNIQUE_PROCESS,
+                RmEndSession, RmGetList, RmRebootReasonPermissionDenied, RmRegisterResources,
+                RmShutdown, RmStartSession, CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RM_UNIQUE_PROCESS,
             },
             Threading::{
                 CreateProcessWithTokenW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes,
@@ -188,19 +188,25 @@ nsis_fn! {
 }
 
 nsis_fn! {
-    /// Ask Restart Manager to gracefully shut down all instances matching the
+    /// Ask Restart Manager to gracefully shut down all processes matching the
     /// same absolute executable path used by FindProcessByFilePath.
     ///
     /// Pops the path and pushes a single status code:
     /// - 0: Shutdown succeeded.
     /// - 1: Invalid input or Restart Manager failure.
-    /// - 2: No matching instances found.
-    fn ShudownApp(nsis: &mut Nsis) -> Result<()> {
+    /// - 2: Insufficient privileges to shut down one or more processes.
+    fn ShutdownApp(nsis: &mut Nsis) -> Result<()> {
         let path = nsis.stack.pop()?;
         let status = match get_running_processes(&path) {
-            Ok(instances) if instances.is_empty() => 2,
-            Ok(instances) if shutdown_instances(&instances) => 0,
-            _ => 1,
+            Ok(processes) if processes.is_empty() => 0,
+            Ok(processes) => match shutdown_processes(&processes) {
+                Ok(_) => 0,
+                Err(error) => match error {
+                    ShutdownError::RestartManagerError => 1,
+                    ShutdownError::PermissionDenied => 2,
+                },
+            },
+            Err(_) => 1,
         };
         nsis.stack.push_int(status)
     }
@@ -411,25 +417,65 @@ fn get_running_processes(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCE
     Ok(instances)
 }
 
-fn shutdown_instances(instances: &[RM_UNIQUE_PROCESS]) -> bool {
+// Only called after shutdown fails. The session contains just the registered apps.
+fn reboot_reasons(session: u32, process_count: usize) -> u32 {
+    let mut apps = vec![RM_PROCESS_INFO::default(); process_count];
+    let mut count = apps.len() as u32;
+    let mut needed = 0;
+    let mut reasons = 0;
+    let error = unsafe {
+        RmGetList(
+            session,
+            &mut needed,
+            &mut count,
+            apps.as_mut_ptr(),
+            &mut reasons,
+        )
+    };
+    if error == 0 {
+        reasons
+    } else {
+        0
+    }
+}
+
+enum ShutdownError {
+    RestartManagerError,
+    PermissionDenied,
+}
+
+fn shutdown_processes(processes: &[RM_UNIQUE_PROCESS]) -> core::result::Result<(), ShutdownError> {
     let mut session = 0;
     let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
     unsafe {
         if RmStartSession(&mut session, 0, key.as_mut_ptr()) != 0 {
-            return false;
+            return Err(ShutdownError::RestartManagerError);
         }
-        let registered = RmRegisterResources(
+        if RmRegisterResources(
             session,
             0,
             ptr::null(),
-            instances.len() as u32,
-            instances.as_ptr(),
+            processes.len() as u32,
+            processes.as_ptr(),
             0,
             ptr::null(),
-        ) == 0;
-        let success = registered && RmShutdown(session, 0, None) == 0;
+        ) != 0
+        {
+            RmEndSession(session);
+            return Err(ShutdownError::RestartManagerError);
+        }
+        let result = match RmShutdown(session, 0, None) {
+            0 => Ok(()),
+            _ if reboot_reasons(session, processes.len())
+                & RmRebootReasonPermissionDenied as u32
+                != 0 =>
+            {
+                Err(ShutdownError::PermissionDenied)
+            }
+            _ => Err(ShutdownError::RestartManagerError),
+        };
         RmEndSession(session);
-        success
+        result
     }
 }
 
@@ -728,7 +774,7 @@ mod tests {
         ] {
             installer.push("sentinel");
             installer.push(path);
-            installer.call(ShudownApp);
+            installer.call(ShutdownApp);
             assert_eq!(installer.pop().as_deref(), Some(expected));
             assert_eq!(installer.pop().as_deref(), Some("sentinel"));
             assert!(!installer.error());
