@@ -164,6 +164,30 @@ nsis_fn! {
 }
 
 nsis_fn! {
+    /// Test if there is a running process with the given file path, skipping processes with the host's pid or can't be queried.
+    /// The input and process names are case-insensitive.
+    ///
+    /// This function takes 1 string on the stack as the parameter:
+    ///
+    /// - $1: file_path
+    ///
+    /// Pushes 1 int on the stack as return value:
+    ///
+    /// - $1:
+    ///   - `0` if there're running processes matching the path
+    ///   - `1` if no running processes matched with the path
+    fn FindProcessByFilePath(nsis: &mut Nsis) -> Result<()> {
+        let file_path = nsis.stack.pop()?;
+
+        if get_running_processes(&file_path).is_ok_and(|processes| !processes.is_empty()) {
+            nsis.stack.push_int(0)
+        } else {
+            nsis.stack.push_int(1)
+        }
+    }
+}
+
+nsis_fn! {
     /// Run program as unelevated user
     ///
     /// This function takes 2 strings on the stack as parameters:
@@ -262,14 +286,6 @@ unsafe fn get_sid(pid: u32) -> Option<OwnedSid> {
     }
 }
 
-fn equal_name(a: &[u16], b: &[u16]) -> bool {
-    a.len() == b.len()
-        && unsafe {
-            CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, TRUE)
-                == CSTR_EQUAL
-        }
-}
-
 fn get_processes(name: &str) -> Vec<u32> {
     let mut processes = Vec::new();
 
@@ -316,6 +332,14 @@ unsafe fn query_process_path(process: HANDLE, buffer: &mut Vec<u16>) -> Option<&
         buffer.reserve_exact(size - buffer.len());
         buffer.resize(size, 0);
     }
+}
+
+fn equal_name(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len()
+        && unsafe {
+            CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, TRUE)
+                == CSTR_EQUAL
+        }
 }
 
 /// Collect all running processes with the executable path, ignore processes we can't query
