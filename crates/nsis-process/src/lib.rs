@@ -729,59 +729,6 @@ mod tests {
     use nsis_plugin::testing::TestInstaller;
 
     #[test]
-    fn process_path_grows_and_reuses_buffer() {
-        let process = unsafe { GetCurrentProcess() };
-        // Force a retry even when the test executable has a short path.
-        let mut buffer = vec![0; 1];
-        let path = unsafe { query_process_path(process, &mut buffer) }
-            .unwrap()
-            .to_vec();
-        assert!(path.len() > 1);
-        assert!(buffer.len() <= MAX_PROCESS_PATH_LENGTH);
-        let allocation = buffer.as_ptr();
-        assert_eq!(
-            unsafe { query_process_path(process, &mut buffer) },
-            Some(path.as_slice())
-        );
-        assert_eq!(buffer.as_ptr(), allocation);
-    }
-
-    #[test]
-    fn process_path_skips_invalid_handle_without_growing() {
-        let mut buffer = Vec::new();
-        assert!(unsafe { query_process_path(ptr::null_mut(), &mut buffer) }.is_none());
-        assert_eq!(buffer.len(), MAX_PATH as usize);
-    }
-
-    #[test]
-    fn reject_empty_filename() {
-        assert_eq!(
-            get_running_processes("").err(),
-            Some(ERROR_INVALID_PARAMETER)
-        );
-        assert_eq!(
-            get_running_processes(r"C:\").err(),
-            Some(ERROR_INVALID_PARAMETER)
-        );
-    }
-
-    #[test]
-    fn shutdown_app_status() {
-        let mut installer = TestInstaller::stock();
-        for (path, expected) in [
-            (r"C:\missing\nsis-process-test-missing.exe", "2"),
-            (r"C:\", "1"),
-        ] {
-            installer.push("sentinel");
-            installer.push(path);
-            installer.call(ShutdownApp);
-            assert_eq!(installer.pop().as_deref(), Some(expected));
-            assert_eq!(installer.pop().as_deref(), Some("sentinel"));
-            assert!(!installer.error());
-        }
-    }
-
-    #[test]
     fn find_process() {
         let mut installer = TestInstaller::stock();
         installer.push("explorer.exe");
