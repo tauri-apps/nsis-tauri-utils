@@ -7,7 +7,7 @@ nsis_plugin::nsis_plugin!();
 /* start-marker */
 extern crate alloc;
 
-use alloc::{borrow::ToOwned, vec, vec::Vec};
+use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
 use core::{ffi::c_void, mem, ops::Deref, ops::DerefMut, ptr};
 
 use windows_sys::{
@@ -270,11 +270,13 @@ fn equal_name(a: &[u16], b: &[u16]) -> bool {
         }
 }
 
-fn visit_processes(name: &[u16], mut visit: impl FnMut(u32)) {
+fn get_processes(name: &str) -> Vec<u32> {
+    let mut processes = Vec::new();
+
     unsafe {
         let snapshot = OwnedHandle::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
         if snapshot.is_invalid() {
-            return;
+            return processes;
         }
         let current_pid = GetCurrentProcessId();
         let mut entry = PROCESSENTRY32W {
@@ -284,21 +286,14 @@ fn visit_processes(name: &[u16], mut visit: impl FnMut(u32)) {
         let mut more = Process32FirstW(*snapshot, &mut entry);
         while more != FALSE {
             if entry.th32ProcessID != current_pid
-                && entry
-                    .szExeFile
-                    .get(..name.len())
-                    .is_some_and(|exe| equal_name(exe, name))
+                && decode_utf16_lossy(&entry.szExeFile).eq_ignore_ascii_case(name)
             {
-                visit(entry.th32ProcessID);
+                processes.push(entry.th32ProcessID);
             }
             more = Process32NextW(*snapshot, &mut entry);
         }
     }
-}
 
-fn get_processes(name: &str) -> Vec<u32> {
-    let mut processes = Vec::new();
-    visit_processes(&encode_utf16(name), |pid| processes.push(pid));
     processes
 }
 
@@ -325,53 +320,51 @@ unsafe fn query_process_path(process: HANDLE, buffer: &mut Vec<u16>) -> Option<&
 
 /// Collect all running processes with the executable path, ignore processes we can't query
 fn get_running_processes(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCESS>, u32> {
-    let path: Vec<_> = encode_utf16(path);
-    let name = path
-        .rsplit(|&c| c == b'\\' as u16 || c == b'/' as u16)
-        .next()
-        .unwrap_or_default();
-    // encode_utf16 includes the trailing NUL even for an empty filename.
-    if name == [0] {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+    if name.is_empty() {
         return Err(ERROR_INVALID_PARAMETER);
     }
-    let mut instances = Vec::new();
+    // Note: `path` is not null-terminated
+    let path: Vec<_> = path.encode_utf16().collect();
     let mut buffer = Vec::new();
     // A process may exit or deny access. Keep scanning for other instances.
-    visit_processes(name, |pid| unsafe {
-        let process = OwnedHandle::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-        if process.is_invalid() {
-            return;
-        }
-        let Some(process_path) = query_process_path(*process, &mut buffer) else {
-            return;
-        };
-        // QueryFullProcessImageNameW excludes the trailing NUL from its length.
-        if !equal_name(process_path, &path[..path.len() - 1]) {
-            return;
-        }
+    let instances = get_processes(name)
+        .into_iter()
+        .filter_map(|pid| unsafe {
+            let process =
+                OwnedHandle::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+            if process.is_invalid() {
+                return None;
+            }
+            let process_path = query_process_path(*process, &mut buffer)?;
+            // QueryFullProcessImageNameW excludes the trailing NUL from its length.
+            if !equal_name(process_path, &path) {
+                return None;
+            }
 
-        let mut app = RM_UNIQUE_PROCESS {
-            dwProcessId: pid,
-            ProcessStartTime: FILETIME::default(),
-        };
-        let (mut exit, mut kernel, mut user) = (
-            FILETIME::default(),
-            FILETIME::default(),
-            FILETIME::default(),
-        );
-        if GetProcessTimes(
-            *process,
-            &mut app.ProcessStartTime,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        ) == FALSE
-        {
-            return;
-        }
+            let mut app = RM_UNIQUE_PROCESS {
+                dwProcessId: pid,
+                ProcessStartTime: FILETIME::default(),
+            };
+            let (mut exit, mut kernel, mut user) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            if GetProcessTimes(
+                *process,
+                &mut app.ProcessStartTime,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            ) == FALSE
+            {
+                return None;
+            }
 
-        instances.push(app);
-    });
+            Some(app)
+        })
+        .collect();
     Ok(instances)
 }
 
@@ -593,6 +586,15 @@ unsafe fn run_as_user(program: &str, arguments: &str) -> bool {
 
 fn encode_utf16(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+fn decode_utf16_lossy(bytes: &[u16]) -> String {
+    let bytes = bytes
+        .iter()
+        .position(|c| *c == 0)
+        .map(|nul| &bytes[..nul])
+        .unwrap_or(bytes);
+    String::from_utf16_lossy(bytes)
 }
 
 fn shell_execute(program_wide: &[u16], arguments: &str) -> bool {
