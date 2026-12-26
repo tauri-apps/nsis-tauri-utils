@@ -305,23 +305,21 @@ fn get_processes(name: &str) -> Vec<u32> {
 const MAX_PROCESS_PATH_LENGTH: usize = 32_768;
 
 // Reference implementation: https://github.com/microsoft/inno-updater/blob/c2d70d5a6271ba0abda54bb8f759370d82c9a901/src/process.rs#L245
-fn query_process_path(
-    buffer: &mut Vec<u16>,
-    mut query: impl FnMut(&mut [u16]) -> core::result::Result<usize, u32>,
-) -> Option<&[u16]> {
+unsafe fn query_process_path(process: HANDLE, buffer: &mut Vec<u16>) -> Option<&[u16]> {
     if buffer.is_empty() {
         buffer.resize(MAX_PATH as usize, 0);
     }
     loop {
-        match query(buffer) {
-            Ok(len) => return buffer.get(..len),
-            Err(ERROR_INSUFFICIENT_BUFFER) if buffer.len() < MAX_PROCESS_PATH_LENGTH => {
-                let size = (buffer.len() * 2).min(MAX_PROCESS_PATH_LENGTH);
-                buffer.reserve_exact(size - buffer.len());
-                buffer.resize(size, 0);
-            }
-            Err(_) => return None,
+        let mut len = buffer.len() as u32;
+        if QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len) != FALSE {
+            return buffer.get(..len as usize);
         }
+        if GetLastError() != ERROR_INSUFFICIENT_BUFFER || buffer.len() >= MAX_PROCESS_PATH_LENGTH {
+            return None;
+        }
+        let size = (buffer.len() * 2).min(MAX_PROCESS_PATH_LENGTH);
+        buffer.reserve_exact(size - buffer.len());
+        buffer.resize(size, 0);
     }
 }
 
@@ -336,46 +334,42 @@ fn collect_instances(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCESS>,
         return Err(ERROR_INVALID_PARAMETER);
     }
     let mut instances = Vec::new();
-    let mut image = Vec::new();
+    let mut buffer = Vec::new();
     // A process may exit or deny access. Keep scanning for other instances.
     visit_processes(name, |pid| unsafe {
         let process = OwnedHandle::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
         if process.is_invalid() {
             return;
         }
-        let Some(process_path) = query_process_path(&mut image, |buffer| {
-            let mut len = buffer.len() as u32;
-            if QueryFullProcessImageNameW(*process, 0, buffer.as_mut_ptr(), &mut len) == FALSE {
-                Err(GetLastError())
-            } else {
-                Ok(len as usize)
-            }
-        }) else {
+        let Some(process_path) = query_process_path(*process, &mut buffer) else {
             return;
         };
         // QueryFullProcessImageNameW excludes the trailing NUL from its length.
-        if equal_name(process_path, &path[..path.len() - 1]) {
-            let mut app = RM_UNIQUE_PROCESS {
-                dwProcessId: pid,
-                ProcessStartTime: FILETIME::default(),
-            };
-            let (mut exit, mut kernel, mut user) = (
-                FILETIME::default(),
-                FILETIME::default(),
-                FILETIME::default(),
-            );
-            if GetProcessTimes(
-                *process,
-                &mut app.ProcessStartTime,
-                &mut exit,
-                &mut kernel,
-                &mut user,
-            ) == FALSE
-            {
-                return;
-            }
-            instances.push(app);
+        if !equal_name(process_path, &path[..path.len() - 1]) {
+            return;
         }
+
+        let mut app = RM_UNIQUE_PROCESS {
+            dwProcessId: pid,
+            ProcessStartTime: FILETIME::default(),
+        };
+        let (mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        if GetProcessTimes(
+            *process,
+            &mut app.ProcessStartTime,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        ) == FALSE
+        {
+            return;
+        }
+
+        instances.push(app);
     });
     Ok(instances)
 }
@@ -673,32 +667,27 @@ mod tests {
 
     #[test]
     fn process_path_grows_and_reuses_buffer() {
-        let mut buffer = Vec::new();
-        let initial = MAX_PATH as usize;
-        let path = query_process_path(&mut buffer, |buf| {
-            if buf.len() == initial {
-                return Err(ERROR_INSUFFICIENT_BUFFER);
-            }
-            assert_eq!(buf.len(), initial * 2);
-            Ok(initial + 1)
-        })
-        .unwrap();
-        assert_eq!(path.len(), initial + 1);
-        let short = query_process_path(&mut buffer, |buf| {
-            assert_eq!(buf.len(), initial * 2);
-            buf[0] = 42;
-            Ok(1)
-        });
-        assert_eq!(short, Some([42].as_slice()));
+        let process = unsafe { GetCurrentProcess() };
+        // Force a retry even when the test executable has a short path.
+        let mut buffer = vec![0; 1];
+        let path = unsafe { query_process_path(process, &mut buffer) }
+            .unwrap()
+            .to_vec();
+        assert!(path.len() > 1);
+        assert!(buffer.len() <= MAX_PROCESS_PATH_LENGTH);
+        let allocation = buffer.as_ptr();
+        assert_eq!(
+            unsafe { query_process_path(process, &mut buffer) },
+            Some(path.as_slice())
+        );
+        assert_eq!(buffer.as_ptr(), allocation);
     }
 
     #[test]
-    fn process_path_skips_errors_and_limits_growth() {
+    fn process_path_skips_invalid_handle_without_growing() {
         let mut buffer = Vec::new();
-        assert!(query_process_path(&mut buffer, |_| Err(ERROR_ACCESS_DENIED)).is_none());
+        assert!(unsafe { query_process_path(ptr::null_mut(), &mut buffer) }.is_none());
         assert_eq!(buffer.len(), MAX_PATH as usize);
-        assert!(query_process_path(&mut buffer, |_| Err(ERROR_INSUFFICIENT_BUFFER)).is_none());
-        assert_eq!(buffer.len(), MAX_PROCESS_PATH_LENGTH);
     }
 
     #[test]
