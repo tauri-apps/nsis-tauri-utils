@@ -323,7 +323,8 @@ unsafe fn query_process_path(process: HANDLE, buffer: &mut Vec<u16>) -> Option<&
     }
 }
 
-fn collect_instances(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCESS>, u32> {
+/// Collect all running processes with the executable path, ignore processes we can't query
+fn get_running_processes(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCESS>, u32> {
     let path: Vec<_> = encode_utf16(path);
     let name = path
         .rsplit(|&c| c == b'\\' as u16 || c == b'/' as u16)
@@ -374,8 +375,8 @@ fn collect_instances(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCESS>,
     Ok(instances)
 }
 
-fn register_instances(path: &str) -> core::result::Result<Option<u32>, u32> {
-    let instances = collect_instances(path)?;
+fn register_running_processes(path: &str) -> core::result::Result<Option<u32>, u32> {
+    let instances = get_running_processes(path)?;
     if instances.is_empty() {
         return Ok(None);
     }
@@ -409,7 +410,7 @@ nsis_fn! {
     /// The caller must end any returned session with RmEndSession, including handle 0.
     fn RegisterAppInstances(nsis: &mut Nsis) -> Result<()> {
         let path = nsis.stack.pop()?;
-        match register_instances(&path) {
+        match register_running_processes(&path) {
             Ok(Some(session)) => {
                 let result = nsis.stack.push_int(session as isize).and_then(|_| nsis.stack.push_int(0));
                 if result.is_err() {
@@ -692,9 +693,12 @@ mod tests {
 
     #[test]
     fn reject_empty_filename() {
-        assert_eq!(collect_instances("").err(), Some(ERROR_INVALID_PARAMETER));
         assert_eq!(
-            collect_instances(r"C:\").err(),
+            get_running_processes("").err(),
+            Some(ERROR_INVALID_PARAMETER)
+        );
+        assert_eq!(
+            get_running_processes(r"C:\").err(),
             Some(ERROR_INVALID_PARAMETER)
         );
     }
