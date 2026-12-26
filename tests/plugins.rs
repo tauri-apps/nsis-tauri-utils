@@ -168,14 +168,14 @@ fn run_target(target: NsisTarget, release_directory: &Path) -> io::Result<()> {
 
     let fixture_prefix = format!("nsis-utils-{run_id}");
 
-    // Run four uniquely named copies of ping so both plugins can test finding and
+    // Run uniquely named copies of ping so both plugins can test shutdown and
     // killing processes, including by current user. ChildGuard cleans up any survivors.
     let ping = Path::new(&env::var_os("WINDIR").expect("WINDIR must be set"))
         .join("System32")
         .join("ping.exe");
     let mut fixtures = Vec::new();
     for prefix in ["standalone", "combined"] {
-        for operation in ["kill", "current"] {
+        for operation in ["kill", "current", "shutdown"] {
             let path = run_directory.join(format!("{fixture_prefix}-{prefix}-{operation}.exe"));
             fs::copy(&ping, &path)?;
             fixtures.push(ChildGuard(

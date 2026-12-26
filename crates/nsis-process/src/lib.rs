@@ -33,7 +33,7 @@ use windows_sys::{
                 TH32CS_SNAPPROCESS,
             },
             RestartManager::{
-                RmEndSession, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
+                RmEndSession, RmRegisterResources, RmShutdown, RmStartSession, CCH_RM_SESSION_KEY,
                 RM_UNIQUE_PROCESS,
             },
             Threading::{
@@ -184,6 +184,25 @@ nsis_fn! {
         } else {
             nsis.stack.push_int(1)
         }
+    }
+}
+
+nsis_fn! {
+    /// Ask Restart Manager to gracefully shut down all instances matching the
+    /// same absolute executable path used by FindProcessByFilePath.
+    ///
+    /// Pops the path and pushes a single status code:
+    /// - 0: Shutdown succeeded.
+    /// - 1: Invalid input or Restart Manager failure.
+    /// - 2: No matching instances found.
+    fn ShudownApp(nsis: &mut Nsis) -> Result<()> {
+        let path = nsis.stack.pop()?;
+        let status = match get_running_processes(&path) {
+            Ok(instances) if instances.is_empty() => 2,
+            Ok(instances) if shutdown_instances(&instances) => 0,
+            _ => 1,
+        };
+        nsis.stack.push_int(status)
     }
 }
 
@@ -392,19 +411,14 @@ fn get_running_processes(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCE
     Ok(instances)
 }
 
-fn register_running_processes(path: &str) -> core::result::Result<Option<u32>, u32> {
-    let instances = get_running_processes(path)?;
-    if instances.is_empty() {
-        return Ok(None);
-    }
+fn shutdown_instances(instances: &[RM_UNIQUE_PROCESS]) -> bool {
     let mut session = 0;
     let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
     unsafe {
         if RmStartSession(&mut session, 0, key.as_mut_ptr()) != 0 {
-            // Preserve the installer's fallback when Restart Manager is unavailable.
-            return Ok(None);
+            return false;
         }
-        let error = RmRegisterResources(
+        let registered = RmRegisterResources(
             session,
             0,
             ptr::null(),
@@ -412,34 +426,10 @@ fn register_running_processes(path: &str) -> core::result::Result<Option<u32>, u
             instances.as_ptr(),
             0,
             ptr::null(),
-        );
-        if error != 0 {
-            RmEndSession(session);
-            return Err(error);
-        }
-    }
-    Ok(Some(session))
-}
-
-nsis_fn! {
-    /// Register all instances of an absolute executable path in one Restart Manager session.
-    /// Pop the Win32 status first, then the session handle (empty if none).
-    /// The caller must end any returned session with RmEndSession, including handle 0.
-    fn RegisterAppInstances(nsis: &mut Nsis) -> Result<()> {
-        let path = nsis.stack.pop()?;
-        match register_running_processes(&path) {
-            Ok(Some(session)) => {
-                let result = nsis.stack.push_int(session as isize).and_then(|_| nsis.stack.push_int(0));
-                if result.is_err() {
-                    unsafe { RmEndSession(session); }
-                }
-                result
-            }
-            other => {
-                nsis.stack.push("")?;
-                nsis.stack.push_int(other.err().unwrap_or(0) as isize)
-            }
-        }
+        ) == 0;
+        let success = registered && RmShutdown(session, 0, None) == 0;
+        RmEndSession(session);
+        success
     }
 }
 
@@ -730,13 +720,19 @@ mod tests {
     }
 
     #[test]
-    fn register_missing_app() {
+    fn shutdown_app_status() {
         let mut installer = TestInstaller::stock();
-        installer.push(r"C:\missing\nsis-process-test-missing.exe");
-        installer.call(RegisterAppInstances);
-        assert_eq!(installer.pop().as_deref(), Some("0"));
-        assert_eq!(installer.pop().as_deref(), Some(""));
-        assert!(!installer.error());
+        for (path, expected) in [
+            (r"C:\missing\nsis-process-test-missing.exe", "2"),
+            (r"C:\", "1"),
+        ] {
+            installer.push("sentinel");
+            installer.push(path);
+            installer.call(ShudownApp);
+            assert_eq!(installer.pop().as_deref(), Some(expected));
+            assert_eq!(installer.pop().as_deref(), Some("sentinel"));
+            assert!(!installer.error());
+        }
     }
 
     #[test]
