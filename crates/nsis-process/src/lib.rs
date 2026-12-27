@@ -34,7 +34,7 @@ use windows_sys::{
             },
             RestartManager::{
                 RmEndSession, RmGetList, RmRebootReasonPermissionDenied, RmRegisterResources,
-                RmShutdown, RmStartSession, CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RM_UNIQUE_PROCESS,
+                RmShutdown, RmStartSession, CCH_RM_SESSION_KEY, RM_UNIQUE_PROCESS,
             },
             Threading::{
                 CreateProcessWithTokenW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes,
@@ -428,26 +428,20 @@ fn get_running_processes(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCE
     Ok(instances)
 }
 
-// Only called after shutdown fails. The session contains just the registered apps.
-fn reboot_reasons(session: u32, process_count: usize) -> u32 {
-    let mut apps = vec![RM_PROCESS_INFO::default(); process_count];
-    let mut count = apps.len() as u32;
+fn reboot_reasons(session: u32) -> u32 {
+    let mut count = 0;
     let mut needed = 0;
     let mut reasons = 0;
-    let error = unsafe {
+    unsafe {
         RmGetList(
             session,
             &mut needed,
             &mut count,
-            apps.as_mut_ptr(),
+            ptr::null_mut(),
             &mut reasons,
         )
     };
-    if error == 0 {
-        reasons
-    } else {
-        0
-    }
+    reasons
 }
 
 enum ShutdownError {
@@ -477,10 +471,7 @@ fn shutdown_processes(processes: &[RM_UNIQUE_PROCESS]) -> core::result::Result<(
         }
         let result = match RmShutdown(session, 0, None) {
             0 => Ok(()),
-            _ if reboot_reasons(session, processes.len())
-                & RmRebootReasonPermissionDenied as u32
-                != 0 =>
-            {
+            _ if reboot_reasons(session) & RmRebootReasonPermissionDenied as u32 != 0 => {
                 Err(ShutdownError::PermissionDenied)
             }
             _ => Err(ShutdownError::RestartManagerError),
