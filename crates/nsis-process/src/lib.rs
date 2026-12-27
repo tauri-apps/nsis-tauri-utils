@@ -169,7 +169,7 @@ nsis_fn! {
     ///
     /// This function takes 1 string on the stack as the parameter:
     ///
-    /// - $1: file_path
+    /// - $1: file_path, absolute path to executable, path separator must be `\`
     ///
     /// Pushes 1 int on the stack as return value:
     ///
@@ -190,6 +190,10 @@ nsis_fn! {
 nsis_fn! {
     /// Ask Restart Manager to gracefully shut down all processes matching the
     /// same absolute executable path used by FindProcessByFilePath.
+    ///
+    /// This function takes 1 string on the stack as the parameter:
+    ///
+    /// - $1: file_path, absolute path to executable, path separator must be `\`
     ///
     /// Pops the path and pushes a single status code:
     /// - 0: Shutdown succeeded.
@@ -375,7 +379,7 @@ fn equal_name(a: &[u16], b: &[u16]) -> bool {
 fn get_running_processes(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCESS>, u32> {
     let path: Vec<_> = encode_utf16(path);
     let name = path
-        .rsplit(|&c| c == b'\\' as u16 || c == b'/' as u16)
+        .rsplit(|&c| c == b'\\' as u16)
         .next()
         .unwrap_or_default();
     // encode_utf16 includes the trailing NUL even for an empty filename.
