@@ -191,6 +191,11 @@ nsis_fn! {
     /// Ask Restart Manager to gracefully shut down all processes matching the
     /// same absolute executable path used by FindProcessByFilePath.
     ///
+    /// This function finds and only shuts down the app processes
+    /// instead of registering the exe path to the Restart Manager,
+    /// because anti-virus and telemetry software can be holding on a handle of that file
+    /// without blocking us from writing to it, see <https://github.com/tauri-apps/tauri/issues/16809>
+    ///
     /// This function takes 1 string on the stack as the parameter:
     ///
     /// - $1: file_path, absolute path to executable, path separator must be `\`
