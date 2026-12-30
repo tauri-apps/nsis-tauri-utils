@@ -573,6 +573,7 @@ mod tests {
     fn spawn_with_spaces() {
         extern crate std;
         use alloc::format;
+        use alloc::string::ToString;
 
         let current = std::env::current_dir().unwrap();
 
