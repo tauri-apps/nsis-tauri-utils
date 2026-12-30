@@ -8,7 +8,7 @@ edition = "2021"
 license = "MIT or Apache-2.0"
 
 [workspace.dependencies]
-nsis-plugin = { version = "0.1.2", default-features = false, features = ["mem-intrinsics"] }
+nsis-plugin = { version = "0.2.0", default-features = false, features = ["mem-intrinsics"] }
 
 [workspace.dependencies.windows-sys]
 version = "0.61.2"
