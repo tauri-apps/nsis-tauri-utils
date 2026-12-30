@@ -1,6 +1,6 @@
 [package]
 name = "nsis-tauri-utils"
-version = "0.5.2"
+version = "0.6.1"
 authors = { workspace = true }
 edition = { workspace = true }
 license = { workspace = true }
@@ -9,9 +9,11 @@ license = { workspace = true }
 crate-type = [ "cdylib" ]
 
 [features]
-test = [ ]
+default = ["unicode"]
+unicode = ["nsis-plugin/unicode"]
+ansi = ["nsis-plugin/ansi"]
 
 [dependencies]
-nsis-plugin-api = { workspace = true }
+nsis-plugin = { workspace = true }
 windows-sys = { workspace = true }
 semver = { version = "1.0", default-features = false }

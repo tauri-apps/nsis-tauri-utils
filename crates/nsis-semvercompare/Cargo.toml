@@ -1,6 +1,6 @@
 [package]
 name = "nsis-semvercompare"
-version = "0.3.0"
+version = "0.4.1"
 authors = { workspace = true }
 edition = { workspace = true }
 license = { workspace = true }
@@ -9,9 +9,13 @@ license = { workspace = true }
 crate-type = [ "cdylib" ]
 
 [features]
-test = [ ]
+default = ["unicode"]
+unicode = ["nsis-plugin/unicode"]
+ansi = ["nsis-plugin/ansi"]
 
 [dependencies]
 semver = { version = "1.0", default-features = false }
-nsis-plugin-api = { workspace = true }
-windows-sys = { workspace = true }
+nsis-plugin = { workspace = true }
+
+[dev-dependencies]
+nsis-plugin = { workspace = true, features = ["testing"] }

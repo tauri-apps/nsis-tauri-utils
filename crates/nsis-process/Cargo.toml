@@ -1,6 +1,6 @@
 [package]
 name = "nsis-process"
-version = "0.4.3"
+version = "0.5.1"
 authors = { workspace = true }
 edition = { workspace = true }
 license = { workspace = true }
@@ -9,8 +9,13 @@ license = { workspace = true }
 crate-type = [ "cdylib" ]
 
 [features]
-test = [ ]
+default = ["unicode"]
+unicode = ["nsis-plugin/unicode"]
+ansi = ["nsis-plugin/ansi"]
 
 [dependencies]
-nsis-plugin-api = { workspace = true }
+nsis-plugin = { workspace = true }
 windows-sys = { workspace = true }
+
+[dev-dependencies]
+nsis-plugin = { workspace = true, features = ["testing"] }
