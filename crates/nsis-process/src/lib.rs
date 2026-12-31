@@ -705,8 +705,8 @@ impl DerefMut for OwnedHandle {
 }
 
 struct RevertPrivilegeOnDrop {
-    process: *mut c_void,
-    privilege: *const u16,
+    process: HANDLE,
+    privilege: PCWSTR,
     previous_state: bool,
 }
 
@@ -775,9 +775,9 @@ mod tests {
         let dir = current.join("dir space");
         std::fs::create_dir_all(&dir).unwrap();
 
-        let systemroot = std::env::var("SYSTEMROOT").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        let systemroot = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".to_owned());
 
-        let cmd = format!("{systemroot}\\System32\\cmd.exe");
+        let cmd = format!(r"{systemroot}\System32\cmd.exe");
         let cmd_out = dir.join("cmdout.exe");
 
         std::fs::copy(cmd, &cmd_out).unwrap();
