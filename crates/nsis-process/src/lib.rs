@@ -7,7 +7,7 @@ nsis_plugin::nsis_plugin!();
 /* start-marker */
 extern crate alloc;
 
-use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
+use alloc::{borrow::ToOwned, vec, vec::Vec};
 use core::{ffi::c_void, mem, ops::Deref, ops::DerefMut, ptr};
 
 use windows_sys::{
@@ -16,9 +16,10 @@ use windows_sys::{
     Win32::{
         Foundation::{
             CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ELEVATION_REQUIRED,
-            ERROR_INVALID_PARAMETER, ERROR_NOT_ALL_ASSIGNED, FALSE, HANDLE, INVALID_HANDLE_VALUE,
-            LUID, TRUE,
+            ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NOT_ALL_ASSIGNED, FALSE,
+            FILETIME, HANDLE, INVALID_HANDLE_VALUE, LUID, MAX_PATH, TRUE,
         },
+        Globalization::{CompareStringOrdinal, CSTR_EQUAL},
         Security::{
             AdjustTokenPrivileges, DuplicateTokenEx, EqualSid, GetTokenInformation,
             LookupPrivilegeValueW, SecurityAnonymous, TokenElevation, TokenPrimary, TokenUser,
@@ -31,10 +32,15 @@ use windows_sys::{
                 CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
                 TH32CS_SNAPPROCESS,
             },
+            RestartManager::{
+                RmEndSession, RmGetList, RmRebootReasonPermissionDenied, RmRegisterResources,
+                RmShutdown, RmStartSession, CCH_RM_SESSION_KEY, RM_UNIQUE_PROCESS,
+            },
             Threading::{
-                CreateProcessWithTokenW, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
-                OpenProcessToken, TerminateProcess, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, STARTUPINFOW,
+                CreateProcessWithTokenW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes,
+                OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
+                PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_TERMINATE, STARTUPINFOW,
             },
         },
         UI::{
@@ -53,7 +59,7 @@ nsis_fn! {
     fn FindProcess(nsis: &mut Nsis) -> Result<()> {
         let name = nsis.stack.pop()?;
 
-        if !get_processes(&name).is_empty() {
+        if !get_processes(&encode_utf16(&name)).is_empty() {
             nsis.stack.push_int(0)
         } else {
             nsis.stack.push_int(1)
@@ -70,7 +76,7 @@ nsis_fn! {
     fn FindProcessCurrentUser(nsis: &mut Nsis) -> Result<()> {
         let name = nsis.stack.pop()?;
 
-        let processes = get_processes(&name);
+        let processes = get_processes(&encode_utf16(&name));
 
         if let Some(user_sid) = unsafe { get_sid(GetCurrentProcessId()) } {
             if processes
@@ -105,7 +111,7 @@ nsis_fn! {
     fn KillProcess(nsis: &mut Nsis) -> Result<()> {
         let name = nsis.stack.pop()?;
 
-        let processes = get_processes(&name);
+        let processes = get_processes(&encode_utf16(&name));
 
         if processes.is_empty() {
             return nsis.stack.push_int(2);
@@ -134,7 +140,7 @@ nsis_fn! {
     fn KillProcessCurrentUser(nsis: &mut Nsis) -> Result<()> {
         let name = nsis.stack.pop()?;
 
-        let processes = get_processes(&name);
+        let processes = get_processes(&encode_utf16(&name));
 
         if processes.is_empty() {
             return nsis.stack.push_int(2);
@@ -154,6 +160,64 @@ nsis_fn! {
         } else {
             nsis.stack.push_int(1)
         }
+    }
+}
+
+nsis_fn! {
+    /// Test if there is a running process with the given file path, skipping processes with the host's pid or can't be queried.
+    /// The input and process names are case-insensitive.
+    ///
+    /// This function takes 1 string on the stack as the parameter:
+    ///
+    /// - $1: file_path, absolute path to executable, path separator must be `\`
+    ///
+    /// Pushes 1 int on the stack as return value:
+    ///
+    /// - $1:
+    ///   - `0` if there're running processes matching the path
+    ///   - `1` if no running processes matched with the path
+    fn FindProcessByFilePath(nsis: &mut Nsis) -> Result<()> {
+        let file_path = nsis.stack.pop()?;
+
+        if get_running_processes(&file_path).is_ok_and(|processes| !processes.is_empty()) {
+            nsis.stack.push_int(0)
+        } else {
+            nsis.stack.push_int(1)
+        }
+    }
+}
+
+nsis_fn! {
+    /// Ask Restart Manager to gracefully shut down all processes matching the
+    /// same absolute executable path used by FindProcessByFilePath.
+    ///
+    /// This function finds and only shuts down the app processes
+    /// instead of registering the exe path to the Restart Manager,
+    /// because anti-virus and telemetry software can be holding on a handle of that file
+    /// without blocking us from writing to it, see <https://github.com/tauri-apps/tauri/issues/16809>
+    ///
+    /// This function takes 1 string on the stack as the parameter:
+    ///
+    /// - $1: file_path, absolute path to executable, path separator must be `\`
+    ///
+    /// Pops the path and pushes a single status code:
+    /// - 0: Shutdown succeeded.
+    /// - 1: Invalid input or Restart Manager failure.
+    /// - 2: Insufficient privileges to shut down one or more processes.
+    fn ShutdownApp(nsis: &mut Nsis) -> Result<()> {
+        let path = nsis.stack.pop()?;
+        let status = match get_running_processes(&path) {
+            Ok(processes) if processes.is_empty() => 0,
+            Ok(processes) => match shutdown_processes(&processes) {
+                Ok(_) => 0,
+                Err(error) => match error {
+                    ShutdownError::RestartManagerError => 1,
+                    ShutdownError::PermissionDenied => 2,
+                },
+            },
+            Err(_) => 1,
+        };
+        nsis.stack.push_int(status)
     }
 }
 
@@ -256,30 +320,170 @@ unsafe fn get_sid(pid: u32) -> Option<OwnedSid> {
     }
 }
 
-fn get_processes(name: &str) -> Vec<u32> {
-    let current_pid = unsafe { GetCurrentProcessId() };
+fn get_processes(name: &[u16]) -> Vec<u32> {
     let mut processes = Vec::new();
 
     unsafe {
-        let handle = OwnedHandle::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
-
-        let mut process = PROCESSENTRY32W {
+        let snapshot = OwnedHandle::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+        if snapshot.is_invalid() {
+            return processes;
+        }
+        let current_pid = GetCurrentProcessId();
+        let mut entry = PROCESSENTRY32W {
             dwSize: mem::size_of::<PROCESSENTRY32W>() as u32,
             ..mem::zeroed()
         };
-
-        if Process32FirstW(*handle, &mut process) == TRUE {
-            while Process32NextW(*handle, &mut process) == TRUE {
-                if current_pid != process.th32ProcessID
-                    && decode_utf16_lossy(&process.szExeFile).to_lowercase() == name.to_lowercase()
-                {
-                    processes.push(process.th32ProcessID);
-                }
+        let mut more = Process32FirstW(*snapshot, &mut entry);
+        while more != FALSE {
+            if entry.th32ProcessID != current_pid
+                && entry
+                    .szExeFile
+                    // `name` here is NUL terminated so can get the string slice and compare directly
+                    .get(..name.len())
+                    .is_some_and(|exe| equal_name(exe, name))
+            {
+                processes.push(entry.th32ProcessID);
             }
+            more = Process32NextW(*snapshot, &mut entry);
         }
     }
 
     processes
+}
+
+const MAX_PROCESS_PATH_LENGTH: usize = 32_768;
+
+// Reference implementation: https://github.com/microsoft/inno-updater/blob/c2d70d5a6271ba0abda54bb8f759370d82c9a901/src/process.rs#L245
+unsafe fn query_process_path(process: HANDLE, buffer: &mut Vec<u16>) -> Option<&[u16]> {
+    if buffer.is_empty() {
+        buffer.resize(MAX_PATH as usize, 0);
+    }
+    loop {
+        let mut len = buffer.len() as u32;
+        if QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len) != FALSE {
+            return buffer.get(..len as usize);
+        }
+        if GetLastError() != ERROR_INSUFFICIENT_BUFFER || buffer.len() >= MAX_PROCESS_PATH_LENGTH {
+            return None;
+        }
+        let size = (buffer.len() * 2).min(MAX_PROCESS_PATH_LENGTH);
+        buffer.reserve_exact(size - buffer.len());
+        buffer.resize(size, 0);
+    }
+}
+
+fn equal_name(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len()
+        && unsafe {
+            CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, TRUE)
+                == CSTR_EQUAL
+        }
+}
+
+/// Collect all running processes with the executable path, ignore processes we can't query
+fn get_running_processes(path: &str) -> core::result::Result<Vec<RM_UNIQUE_PROCESS>, u32> {
+    let path: Vec<_> = encode_utf16(path);
+    let name = path
+        .rsplit(|&c| c == b'\\' as u16)
+        .next()
+        .unwrap_or_default();
+    // encode_utf16 includes the trailing NUL even for an empty filename.
+    if name == [0] {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let mut buffer = Vec::new();
+    // A process may exit or deny access. Keep scanning for other instances.
+    let instances = get_processes(name)
+        .into_iter()
+        .filter_map(|pid| unsafe {
+            let process =
+                OwnedHandle::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+            if process.is_invalid() {
+                return None;
+            }
+            let process_path = query_process_path(*process, &mut buffer)?;
+            // QueryFullProcessImageNameW excludes the trailing NUL from its length.
+            if !equal_name(process_path, &path[..path.len() - 1]) {
+                return None;
+            }
+
+            let mut app = RM_UNIQUE_PROCESS {
+                dwProcessId: pid,
+                ProcessStartTime: FILETIME::default(),
+            };
+            let (mut exit, mut kernel, mut user) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            if GetProcessTimes(
+                *process,
+                &mut app.ProcessStartTime,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            ) == FALSE
+            {
+                return None;
+            }
+
+            Some(app)
+        })
+        .collect();
+    Ok(instances)
+}
+
+fn reboot_reasons(session: u32) -> u32 {
+    let mut count = 0;
+    let mut needed = 0;
+    let mut reasons = 0;
+    unsafe {
+        RmGetList(
+            session,
+            &mut needed,
+            &mut count,
+            ptr::null_mut(),
+            &mut reasons,
+        )
+    };
+    reasons
+}
+
+enum ShutdownError {
+    RestartManagerError,
+    PermissionDenied,
+}
+
+fn shutdown_processes(processes: &[RM_UNIQUE_PROCESS]) -> core::result::Result<(), ShutdownError> {
+    let mut session = 0;
+    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    unsafe {
+        if RmStartSession(&mut session, 0, key.as_mut_ptr()) != 0 {
+            return Err(ShutdownError::RestartManagerError);
+        }
+        if RmRegisterResources(
+            session,
+            0,
+            ptr::null(),
+            processes.len() as u32,
+            processes.as_ptr(),
+            0,
+            ptr::null(),
+        ) != 0
+        {
+            RmEndSession(session);
+            return Err(ShutdownError::RestartManagerError);
+        }
+        let result = match RmShutdown(session, 0, None) {
+            0 => Ok(()),
+            _ if reboot_reasons(session) & RmRebootReasonPermissionDenied as u32 != 0 => {
+                Err(ShutdownError::PermissionDenied)
+            }
+            _ => Err(ShutdownError::RestartManagerError),
+        };
+        RmEndSession(session);
+        result
+    }
 }
 
 unsafe fn is_elevated(process: HANDLE) -> bool {
@@ -449,15 +653,6 @@ unsafe fn run_as_user(program: &str, arguments: &str) -> bool {
 
 fn encode_utf16(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn decode_utf16_lossy(bytes: &[u16]) -> String {
-    let bytes = bytes
-        .iter()
-        .position(|c| *c == 0)
-        .map(|nul| &bytes[..nul])
-        .unwrap_or(bytes);
-    String::from_utf16_lossy(bytes)
 }
 
 fn shell_execute(program_wide: &[u16], arguments: &str) -> bool {

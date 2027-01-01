@@ -57,6 +57,22 @@ Var Report
     ${StringPlugin}::StrReplace "$1" "x" "xx"
     !insertmacro Check "$1" "${Prefix}: output truncated to host string capacity"
 
+    ${ProcessPlugin}::FindProcessByFilePath "$EXEDIR\${FIXTURE_PREFIX}-missing.exe"
+    !insertmacro Check "1" "${Prefix}: missing app path"
+    ${ProcessPlugin}::ShutdownApp "$EXEDIR\${FIXTURE_PREFIX}-missing.exe"
+    !insertmacro Check "0" "${Prefix}: missing app"
+
+    ${ProcessPlugin}::FindProcessByFilePath "$EXEDIR\other\${FIXTURE_PREFIX}-${Prefix}-shutdown.exe"
+    !insertmacro Check "1" "${Prefix}: ignore the same filename in a different directory"
+    ${ProcessPlugin}::ShutdownApp "$EXEDIR\other\${FIXTURE_PREFIX}-${Prefix}-shutdown.exe"
+    !insertmacro Check "0" "${Prefix}: skip shutdown for a different directory"
+    ${ProcessPlugin}::FindProcessByFilePath "$EXEDIR\${FIXTURE_PREFIX}-${Prefix}-shutdown.exe"
+    !insertmacro Check "0" "${Prefix}: find running fixture by path"
+    ${ProcessPlugin}::ShutdownApp "$EXEDIR\${FIXTURE_PREFIX}-${Prefix}-shutdown.exe"
+    !insertmacro Check "0" "${Prefix}: shut down fixture"
+    ${ProcessPlugin}::FindProcessByFilePath "$EXEDIR\${FIXTURE_PREFIX}-${Prefix}-shutdown.exe"
+    !insertmacro Check "1" "${Prefix}: shutdown fixture is absent"
+
     ${ProcessPlugin}::FindProcess "${FIXTURE_PREFIX}-${Prefix}-kill.exe"
     !insertmacro Check "0" "${Prefix}: find running fixture"
     ${ProcessPlugin}::FindProcessCurrentUser "${FIXTURE_PREFIX}-${Prefix}-current.exe"
