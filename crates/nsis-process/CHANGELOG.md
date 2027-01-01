@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.2]
+
+- [`53008e9`](https://www.github.com/tauri-apps/nsis-tauri-utils/commit/53008e9d3538602787a30fb2eeb7722593632454) ([#69](https://www.github.com/tauri-apps/nsis-tauri-utils/pull/69) by [@renovate](https://www.github.com/tauri-apps/nsis-tauri-utils/../../renovate)) Updated dependency `nsis_plugin` to 0.2
+- [`2109fac`](https://www.github.com/tauri-apps/nsis-tauri-utils/commit/2109facb6826846e505d20cfc2db4f6618de49e7) ([#70](https://www.github.com/tauri-apps/nsis-tauri-utils/pull/70) by [@Legend-Master](https://www.github.com/tauri-apps/nsis-tauri-utils/../../Legend-Master)) Add `FindProcessByFilePath` and `ShutdownApp` to find and gracefully shut down running applications by absolute executable path. 
+    
+    Compared to `FindProcess` and `KillProcess`, they use absolute executable path instead of the executable name and `ShutdownApp` uses Windows Restart Manager instead of calling `TerminateProcess` directly.
+
 ## [0.5.1]
 
 - [`458e486`](https://www.github.com/tauri-apps/nsis-tauri-utils/commit/458e4865979699fb628fe3345dfdc860bdb41691) Place release DLLs under Plugins/<target>/ in each ZIP.

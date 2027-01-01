@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.2]
+
+- [`53008e9`](https://www.github.com/tauri-apps/nsis-tauri-utils/commit/53008e9d3538602787a30fb2eeb7722593632454) ([#69](https://www.github.com/tauri-apps/nsis-tauri-utils/pull/69) by [@renovate](https://www.github.com/tauri-apps/nsis-tauri-utils/../../renovate)) Updated dependency `nsis_plugin` to 0.2
+
+
+
 ## [0.4.1]
 
 - [`458e486`](https://www.github.com/tauri-apps/nsis-tauri-utils/commit/458e4865979699fb628fe3345dfdc860bdb41691) Place release DLLs under Plugins/<target>/ in each ZIP.
